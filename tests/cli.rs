@@ -116,7 +116,10 @@ fn unused_address() -> Result<SocketAddr> {
 async fn request(address: SocketAddr) -> Result<(StatusCode, Bytes)> {
     let request = Request::builder()
         .uri(format!("http://{address}/document"))
-        .header("host", format!("notes.web.localhost:{}", address.port()))
+        .header(
+            "host",
+            format!("notes--nweb.app.localhost:{}", address.port()),
+        )
         .body(Full::new(Bytes::new()))?;
     let response = timeout(
         Duration::from_secs(15),
@@ -185,7 +188,7 @@ async fn cli_pairing_with_and_without_a_running_agent() -> Result<()> {
     assert_eq!(body, "from peer");
     let a_store = StateStore::open(a_directory.path())?;
     assert_eq!(
-        a_store.read::<Config>()?.routes["notes.web.localhost"],
+        a_store.read::<Config>()?.routes["notes--nweb.app.localhost"],
         b_id
     );
 
@@ -210,7 +213,7 @@ async fn cli_pairing_with_and_without_a_running_agent() -> Result<()> {
             .await
             .is_err()
     );
-    assert_eq!(a_store.read::<Config>()?.listen, a_address);
+    assert_eq!(a_store.read::<Config>()?.listen, a_address.into());
 
     let ticket = command(a_directory.path(), &["invite"]).await?;
     command(b_directory.path(), &["pair", &ticket]).await?;
@@ -228,5 +231,77 @@ async fn cli_pairing_with_and_without_a_running_agent() -> Result<()> {
     drop(b);
     a_task.abort();
     b_task.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_serves_control_and_echo_on_unix_sockets() -> Result<()> {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let socket = directory.path().join("agent.sock");
+    let echo = directory.path().join("echo.sock");
+    let listen = format!("unix:{}", socket.display());
+    let upstream = format!("unix:{}", echo.display());
+    assert!(
+        command(
+            directory.path(),
+            &[
+                "--upstream",
+                "http://127.0.0.1:9",
+                "serve",
+                "--echo-upstream"
+            ]
+        )
+        .await
+        .is_err()
+    );
+    let mut child = Command::new(BIN)
+        .arg("--state-dir")
+        .arg(directory.path())
+        .args([
+            "--device-name",
+            "Unix Mac",
+            "--listen",
+            &listen,
+            "--upstream",
+            &upstream,
+            "serve",
+            "--echo-upstream",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let stdout = child.stdout.take().context("missing readiness output")?;
+    let line = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).map(|_| line)
+    });
+    let ready: Value = serde_json::from_str(&timeout(Duration::from_secs(10), line).await???)?;
+    assert_eq!(ready["listen"], listen);
+    assert_eq!(ready["echo_upstream"], true);
+    let process = Process(child);
+
+    let ticket = command(directory.path(), &["invite"]).await?;
+    assert!(ticket.starts_with("xe1:"));
+    assert!(
+        command(directory.path(), &["ui"])
+            .await?
+            .starts_with("/_xe/ui/#token=")
+    );
+    assert!(socket.exists() && echo.exists());
+
+    let pid = process.0.id().to_string();
+    let mut process = process;
+    Command::new("kill").args(["-TERM", &pid]).status()?;
+    let child = &mut process.0;
+    timeout(Duration::from_secs(10), async {
+        while child.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!socket.exists() && !echo.exists());
     Ok(())
 }

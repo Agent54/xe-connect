@@ -86,7 +86,7 @@ export async function api<T>(
   if (!response.ok) {
     throw new Error(
       response.status === 401
-        ? "Access denied. Run the ui command again to get a fresh private link."
+        ? "Access denied. Reopen the UI from Xe Launcher, or run the ui command again, to get a fresh private link."
         : payload.message ?? `Request failed (${response.status}).`,
     );
   }

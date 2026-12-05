@@ -8,13 +8,7 @@ use anyhow::{Context, Result, bail};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 
-/// Human-readable metadata, independent of the cryptographic device identity.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub device_name: String,
-    pub user_name: Option<String>,
-}
+pub use xe_connect_core::Profile;
 
 /// All state belongs to a directory chosen by the embedding application or CLI.
 #[derive(Clone, Debug)]

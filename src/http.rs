@@ -9,7 +9,7 @@ use hyper::{
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, anyhow::Error>;
 pub(crate) const ERROR_HEADER: &str = "x-xe-connect-error";
-pub(crate) const SOURCE_HEADER: &str = "x-xe-source-peer";
+pub(crate) const SOURCE_HEADER: &str = xe_connect_core::echo::SOURCE_PEER_HEADER;
 pub(crate) const GATEWAY_HEADER: &str = "x-xe-gateway-token";
 
 pub(crate) fn body(body: Incoming) -> Body {
@@ -45,34 +45,9 @@ pub(crate) fn error(
     response
 }
 
-/// Accept the launcher's one- and two-label .localhost routes, never arbitrary hosts.
+/// Accept only canonical `<name>.app.localhost` service hosts; see xe-connect-core.
 pub(crate) fn hostname(authority: &str) -> Result<String> {
-    let authority: hyper::http::uri::Authority = authority.parse()?;
-    ensure!(!authority.as_str().contains('@'), "invalid hostname");
-    if authority.as_str().contains(':') {
-        ensure!(authority.port_u16().is_some(), "invalid port");
-    }
-    let name = authority.host().to_ascii_lowercase();
-    let labels = name
-        .strip_suffix(".localhost")
-        .ok_or_else(|| anyhow::anyhow!("only .localhost services are routed"))?;
-    let labels: Vec<_> = labels.split('.').collect();
-    ensure!(
-        (1..=2).contains(&labels.len()),
-        "expected one or two labels before .localhost"
-    );
-    for label in labels {
-        ensure!(
-            !label.is_empty()
-                && label.len() <= 63
-                && label.as_bytes()[0].is_ascii_alphanumeric()
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-            "invalid service hostname"
-        );
-    }
-    Ok(name)
+    xe_connect_core::service_hostname(authority)
 }
 
 pub(crate) fn request_hostname(uri: &Uri, headers: &HeaderMap) -> Result<String> {

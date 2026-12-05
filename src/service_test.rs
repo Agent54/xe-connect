@@ -15,7 +15,7 @@ impl Agent {
                 .uri("/")
                 .header(HOST, &hostname)
                 .body(http::full(""))?;
-            let (provider, mut response) = if self.probe(&hostname).await {
+            let (provider, mut response) = if self.probe(&hostname, None).await {
                 (
                     None,
                     self.forward_local(request, &hostname, None, Scheme::Http, lease)

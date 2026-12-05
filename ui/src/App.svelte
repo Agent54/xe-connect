@@ -421,7 +421,7 @@
                 <label for="hostname">Service hostname</label><input
                   id="hostname"
                   bind:value={hostname}
-                  placeholder="notes.localhost"
+                  placeholder="notes.app.localhost"
                   required
                 /><button
                   class="secondary wide"

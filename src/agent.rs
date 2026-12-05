@@ -28,17 +28,22 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
 };
 use iroh::{
-    Endpoint, EndpointAddr, PublicKey, Watcher,
+    Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, Watcher,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, oneshot},
     time::{Instant as Deadline, timeout, timeout_at},
 };
 
 use crate::{
-    config::{Config, Invitation, Peer, Settings, Ticket, new_token, now, validate_profile},
+    config::{
+        Config, Invitation, Peer, Settings, Ticket, Upstream, new_token, now, validate_profile,
+    },
     http::{self, Body, ERROR_HEADER, GATEWAY_HEADER, SOURCE_HEADER},
     protocol::{self, Operation, Reply, Scheme},
     runtime::RuntimeConfig,
@@ -64,8 +69,13 @@ const UPSTREAM_POOL_MAX_IDLE: usize = 4;
 const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_MISS_BACKOFF: Duration = Duration::from_secs(1);
 
+#[cfg(unix)]
+#[path = "echo.rs"]
+mod echo;
 #[path = "service_test.rs"]
 mod service_test;
+#[cfg(unix)]
+pub use echo::bind_unix_socket;
 type Stream = (SendStream, RecvStream);
 type Dial = Shared<BoxFuture<'static, std::result::Result<Connection, Arc<str>>>>;
 
@@ -147,6 +157,7 @@ impl Agent {
         })
         .await??;
         let endpoint = Endpoint::builder(presets::N0)
+            .relay_mode(RelayMode::Custom(browser_safe_relay_map()))
             .secret_key(key)
             .alpns(vec![protocol::ALPN.to_vec()])
             .bind()
@@ -241,6 +252,7 @@ impl Agent {
                     _ = publisher.endpoint.closed() => break,
                     address = addresses.next() => {
                         let Some(address) = address else { break };
+                        let address = xe_connect_core::sanitize_endpoint_addr(address);
                         if let Err(error) = publisher.state.update(move |config| {
                             config.last_address = Some(address);
                             Ok(())
@@ -256,7 +268,8 @@ impl Agent {
         Ok(Peer {
             address: self.endpoint.addr(),
             profile: self.state.get().profile.clone(),
-        })
+        }
+        .sanitized())
     }
 
     pub fn store(&self) -> &StateStore {
@@ -281,7 +294,7 @@ impl Agent {
         &self,
         update: impl FnOnce(&mut Config) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        let listen = self.state.get().listen;
+        let listen = self.state.get().listen.clone();
         let result = self
             .state
             .update(move |config| {
@@ -367,7 +380,8 @@ impl Agent {
         );
         let peer = reply
             .peer
-            .context("pairing reply is missing device identity")?;
+            .context("pairing reply is missing device identity")?
+            .sanitized();
         ensure!(
             peer.address.id == ticket.peer.address.id,
             "pairing reply identity mismatch"
@@ -397,12 +411,23 @@ impl Agent {
         }
     }
 
-    /// The same request handler can later be attached to a Unix listener.
+    /// Serve the local control API and service bridge on a loopback TCP listener.
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         ensure!(
             listener.local_addr()?.ip().is_loopback(),
             "listener must be loopback-only"
         );
+        self.serve(Listener::Tcp(listener)).await
+    }
+
+    /// Serve the same handler on a Unix socket. Bind it with [`bind_unix_socket`]
+    /// while this agent holds the state lock, so a live socket is never replaced.
+    #[cfg(unix)]
+    pub async fn serve_unix(self: Arc<Self>, listener: UnixListener) -> Result<()> {
+        self.serve(Listener::Unix(listener)).await
+    }
+
+    async fn serve(self: Arc<Self>, listener: Listener) -> Result<()> {
         // Own the listener task; a parent can stop polling this observer future.
         let (send, receive) = oneshot::channel();
         let agent = self.clone();
@@ -419,12 +444,12 @@ impl Agent {
         }
     }
 
-    async fn accept_http(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    async fn accept_http(self: Arc<Self>, listener: Listener) -> Result<()> {
         loop {
             tokio::select! {
                 _ = self.tasks.cancel.cancelled() => return Ok(()),
                 incoming = listener.accept() => {
-                    let (stream, _) = incoming?;
+                    let stream = incoming?;
                     let Ok(permit) = self.http_slots.clone().try_acquire_owned() else { continue };
                     let lease = Arc::new(permit);
                     let agent = self.clone();
@@ -500,7 +525,7 @@ impl Agent {
                 return http::error(StatusCode::BAD_REQUEST, "invalid_gateway_scheme", error);
             }
         };
-        if self.probe(&hostname).await {
+        if self.probe(&hostname, None).await {
             return match self
                 .forward_local(request.map(http::body), &hostname, None, scheme, lease)
                 .await
@@ -615,21 +640,48 @@ impl Agent {
         }
     }
 
-    async fn probe(&self, hostname: &str) -> bool {
+    /// HEAD / against the upstream; anything but 404 means the service is offered
+    /// here. Probes made for a peer carry its identity, like forwarded requests.
+    async fn probe(&self, hostname: &str, caller: Option<PublicKey>) -> bool {
         let config = self.state.get();
         let Ok((uri, host)) = upstream_target(&config, hostname, "/") else {
             return false;
         };
-        let Ok(request) = Request::builder()
+        let mut request = Request::builder()
             .method(Method::HEAD)
             .uri(uri)
-            .header(HOST, host)
-            .body(http::full(""))
-        else {
+            .header(HOST, host);
+        if let Some(caller) = caller {
+            request = request.header(SOURCE_HEADER, caller.to_string());
+        }
+        let Ok(request) = request.body(http::full("")) else {
             return false;
         };
-        matches!(timeout(Duration::from_millis(config.probe_timeout_ms), self.client.request(request)).await,
+        matches!(timeout(Duration::from_millis(config.probe_timeout_ms), self.upstream_request(request)).await,
             Ok(Ok(response)) if response.status() != StatusCode::NOT_FOUND)
+    }
+
+    async fn upstream_request(&self, request: Request<Body>) -> Result<Response<Incoming>> {
+        match self.state.get().upstream()? {
+            Upstream::Http(_) => Ok(self.client.request(request).await?),
+            #[cfg(unix)]
+            Upstream::Unix(path) => {
+                let stream = UnixStream::connect(&path)
+                    .await
+                    .with_context(|| format!("connect upstream unix:{}", path.display()))?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                ensure!(
+                    self.tasks.spawn(async move {
+                        let _ = connection.with_upgrades().await;
+                    }),
+                    "agent is closing"
+                );
+                Ok(sender.send_request(request).await?)
+            }
+            #[cfg(not(unix))]
+            Upstream::Unix(_) => anyhow::bail!("Unix socket upstreams are not supported here"),
+        }
     }
 
     async fn connection(
@@ -832,6 +884,7 @@ impl Agent {
                     }
                     ensure!(peer.address.id == caller, "pairing identity mismatch");
                     validate_profile(&peer.profile)?;
+                    let peer = peer.sanitized();
                     let id = caller.to_string();
                     let mut promotion = None;
                     let reply = if !self.state.get().invitation_authorizes(&token, &id) {
@@ -900,7 +953,7 @@ impl Agent {
         };
         let available = self
             .operation(deadline, async {
-                let available = self.probe(&hostname).await;
+                let available = self.probe(&hostname, Some(caller)).await;
                 let reply = if available {
                     Reply::ok(Some(self.peer()?))
                 } else {
@@ -1086,7 +1139,7 @@ impl Agent {
                         .await?;
                         send.finish()?;
                         let reply: Reply = protocol::read(&mut receive).await?;
-                        let advertised = reply.peer.unwrap_or(peer.clone());
+                        let advertised = reply.peer.unwrap_or(peer.clone()).sanitized();
                         ensure!(
                             advertised.address.id == peer.address.id,
                             "discovery identity mismatch"
@@ -1170,7 +1223,7 @@ impl Agent {
                 .insert(SOURCE_HEADER, caller.to_string().parse()?);
         }
         *request.uri_mut() = uri;
-        let mut response = timeout(HEADER_TIMEOUT, self.client.request(request))
+        let mut response = timeout(HEADER_TIMEOUT, self.upstream_request(request))
             .await
             .context("upstream response timed out")??;
         self.bridge_upgrade(downstream, &mut response, lease);
@@ -1315,21 +1368,54 @@ fn remember_invitation(config: &mut Config, ticket: &Ticket) {
 }
 
 fn upstream_target(config: &Config, hostname: &str, path: &str) -> Result<(Uri, String)> {
-    let upstream: Uri = config.upstream.parse()?;
-    let authority = upstream
-        .authority()
-        .context("upstream is missing an authority")?;
-    let uri = format!(
-        "{}://{}{path}",
-        upstream.scheme_str().unwrap_or("http"),
-        authority
-    )
-    .parse()?;
-    let host = match upstream.port_u16() {
-        Some(port) => format!("{hostname}:{port}"),
-        None => hostname.into(),
-    };
-    Ok((uri, host))
+    match config.upstream()? {
+        Upstream::Http(upstream) => {
+            let authority = upstream
+                .authority()
+                .context("upstream is missing an authority")?;
+            let uri = format!(
+                "{}://{}{path}",
+                upstream.scheme_str().unwrap_or("http"),
+                authority
+            )
+            .parse()?;
+            let host = match upstream.port_u16() {
+                Some(port) => format!("{hostname}:{port}"),
+                None => hostname.into(),
+            };
+            Ok((uri, host))
+        }
+        // One connection per request; the request target stays in origin form.
+        Upstream::Unix(_) => Ok((path.parse()?, hostname.into())),
+    }
+}
+
+/// iroh's production relays without trailing-dot hostnames (see xe-connect-core).
+fn browser_safe_relay_map() -> RelayMap {
+    iroh::defaults::prod::default_relay_map()
+        .urls::<Vec<RelayUrl>>()
+        .iter()
+        .map(xe_connect_core::strip_trailing_dot)
+        .collect()
+}
+
+trait LocalStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> LocalStream for T {}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
+impl Listener {
+    async fn accept(&self) -> std::io::Result<Box<dyn LocalStream>> {
+        Ok(match self {
+            Self::Tcp(listener) => Box::new(listener.accept().await?.0),
+            #[cfg(unix)]
+            Self::Unix(listener) => Box::new(listener.accept().await?.0),
+        })
+    }
 }
 
 #[cfg(test)]

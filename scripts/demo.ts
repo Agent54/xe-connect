@@ -146,7 +146,7 @@ export class Demo {
     directory = resolve(directory);
     this.a = new Computer(
       "Computer A",
-      "alpha.localhost",
+      "alpha.app.localhost",
       join(directory, "computer-a"),
       basePort,
       basePort + 1,
@@ -154,7 +154,7 @@ export class Demo {
     );
     this.b = new Computer(
       "Computer B",
-      "beta.web.localhost",
+      "beta--nweb.app.localhost",
       join(directory, "computer-b"),
       basePort + 10,
       basePort + 11,
@@ -307,7 +307,7 @@ export class Demo {
       console.log(`${computer.name}: ${await computer.command("ui")}`);
     }
     console.log(
-      "Create an invitation in A, paste it in B, then test beta.web.localhost in A.",
+      "Create an invitation in A, paste it in B, then test beta--nweb.app.localhost in A.",
     );
     console.log(
       "In another terminal, create a ticket on A, then paste it into B's command:",

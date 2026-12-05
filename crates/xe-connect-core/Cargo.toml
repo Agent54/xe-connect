@@ -1,0 +1,15 @@
+[package]
+name = "xe-connect-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+description = "Transport-neutral xe-connect types shared by native agents and browser peers"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+iroh-base = { version = "=1.5.0", default-features = false, features = ["key", "relay"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2.5"

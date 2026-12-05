@@ -1,8 +1,8 @@
 # xe-connect
 
 A noninteractive standalone HTTP bridge between paired iroh computers. Apps use
-ordinary `.localhost` HTTP addresses; iroh handles encrypted direct connections
-and relay fallback between computers.
+their canonical `<name>.app.localhost` addresses; iroh handles encrypted direct
+connections and relay fallback between computers.
 
 This first version has a Rust library and a thin CLI. It does not install DNS,
 manage containers, or require stdin. Workerd or another local gateway remains
@@ -26,6 +26,12 @@ For a Rust-only embedding without the UI, use `cargo build --locked
 --no-default-features`, or set `default-features = false` on the library dependency.
 The control API and service tests remain available without the UI.
 
+The workspace also contains `crates/xe-connect-core`: tickets, peer profiles, the
+peer protocol frames, the service hostname rule, relay URL hygiene and the preview
+echo contract. It has no sockets, files, clocks or async runtime and builds for
+`wasm32-unknown-unknown`, so browser and mobile peers can share it (see
+[Browser and mobile peers](#browser-and-mobile-peers)).
+
 ## Run
 
 On each computer, start the agent with its local gateway's address:
@@ -45,6 +51,40 @@ The agent prints one JSON readiness record to stdout. Diagnostics go to stderr.
 SIGINT or SIGTERM shuts it down. It refuses a non-loopback HTTP listener and a
 second agent using the same state directory.
 
+### Unix sockets
+
+Both local addresses can be Unix sockets instead of TCP ports (macOS and Linux):
+
+```sh
+xe-connect --state-dir ~/.xe/run/xe-connect \
+  --listen unix:$HOME/.xe/run/xe-connect/agent.sock \
+  --upstream unix:$HOME/.xe/run/xe-connect/echo.sock serve --echo-upstream
+```
+
+Paths must be absolute and at most 103 bytes. The listener socket is bound only
+after the agent holds its state lock, replaces a stale socket file (never another
+file type), is created with mode `0600`, and is removed on shutdown. Put it in a
+private (`0700`) directory. Requests on the socket are dispatched exactly like TCP
+ones: `Host: localhost` selects the control API and UI; `Host:
+<name>.app.localhost` selects service routing. The CLI's running-agent commands
+connect over the same socket. A `unix:` upstream receives one HTTP/1.1 connection
+per request with `Host: <name>.app.localhost` and an origin-form target.
+
+### Preview echo
+
+`serve --echo-upstream` requires a `unix:` upstream and binds it inside the agent.
+Instead of applications, every paired computer then answers any service request
+with only
+
+```json
+{"device_name":"Jan's Mac","service":"notes.app.localhost"}
+```
+
+Requests (and HEAD probes) made on behalf of a paired peer carry
+`X-Xe-Source-Peer`; anything without it gets 404. So the local-first probe always
+misses, requests always travel to a peer, and no application is reachable through
+the bridge. Xe Launcher uses this mode for its early preview.
+
 ## Diagnostics UI
 
 With the agent running, print its private browser link:
@@ -53,7 +93,9 @@ With the agent running, print its private browser link:
 xe-connect --state-dir ./computer-state ui
 ```
 
-Open the printed URL. The minimal Svelte app at `/_xe/ui/` shows paired computers,
+Open the printed URL. With a Unix listener the command prints only the
+`/_xe/ui/#token=…` path: open it through a same-origin gateway (Xe Launcher proxies
+`compose-ui.localhost/_xe/` to the socket). The minimal Svelte app at `/_xe/ui/` shows paired computers,
 selected direct/relay paths and RTT, cached service routes, network/relay reports,
 resource usage, and the complete raw diagnostics snapshot. It refreshes every five
 seconds while the tab is visible. Pairing, invitation creation, unpairing, and an
@@ -66,7 +108,7 @@ reload needs the private link again. No token is placed in static assets, query
 strings, cookies, or browser storage. `Forget token` clears this tab's UI access;
 the agent, pairings, and peer connections keep running. The static shell
 is public on loopback control hosts; every data/action endpoint still requires
-`Authorization: Bearer …`. Application `.localhost` hosts do not serve the UI.
+`Authorization: Bearer …`. Application `.app.localhost` hosts do not serve the UI.
 An embedding wrapper must protect its browser-facing interface and proxy the
 `/_xe/ui/` assets and appropriate `/_xe/` API endpoints on the same origin.
 
@@ -78,7 +120,7 @@ checks. There is no SvelteKit server or router dependency.
 
 ### Explicit service check
 
-`POST /_xe/test` accepts `{"hostname":"notes.localhost"}` with the local control
+`POST /_xe/test` accepts `{"hostname":"notes.app.localhost"}` with the local control
 token. It runs the normal local HEAD probe, cached-provider lookup, and
 first-positive peer discovery, then sends **GET /** without cookies, authorization,
 or redirects. It can start containers and update the route cache. Passive
@@ -87,8 +129,8 @@ or redirects. It can start containers and update the route cache. Passive
 The result includes `hostname`, `provider` (`local`, `peer`, or `none`), `peer_id`,
 HTTP `status`, `elapsed_ms`, `body_preview`, and `truncated`. It has a 20-second
 overall deadline and reads at most 4 KiB plus one body frame to detect truncation.
-The preview is rendered as text, never executed as HTML. Only the existing one-
-and two-label `.localhost` hostnames are accepted; arbitrary URLs, methods, paths,
+The preview is rendered as text, never executed as HTML. Only canonical
+`<name>.app.localhost` service names are accepted; arbitrary URLs, methods, paths,
 and headers cannot be supplied. An unavailable service returns status 404 inside
 the result; malformed input or operational failure produces an API error.
 Library callers can use `Agent::test_service(hostname).await` without a listener.
@@ -138,20 +180,31 @@ list; accepting it again requires a fresh invitation.
 ## Route HTTP
 
 ```sh
-curl http://notes.localhost:5198/documents
-curl http://notes.web.localhost:5198/documents
+curl http://notes.app.localhost:5198/documents
+curl http://notes--nweb.app.localhost:5198/documents
+curl --unix-socket ~/.xe/run/xe-connect/agent.sock http://notes.app.localhost/
 ```
 
 If the client does not resolve `.localhost` subdomains to loopback, use:
 
 ```sh
-curl --resolve notes.localhost:5198:127.0.0.1 \
-  http://notes.localhost:5198/documents
+curl --resolve notes.app.localhost:5198:127.0.0.1 \
+  http://notes.app.localhost:5198/documents
 ```
 
-Only hostnames with one or two labels before `.localhost` are accepted. The
-listener port is the port of this agent, not a remote container's port. Workerd
-can interpret a second hostname label as a service port selector as usual.
+### Service hostnames
+
+A service is named by Xe Launcher's canonical HTTPS app host: exactly one label
+before `.app.localhost`, such as `notes.app.localhost`,
+`notes--p8080.app.localhost` (published port) or `notes--nweb.app.localhost`
+(named port). That name is the routing key end to end: in probes, discovery,
+saved routes and the `Host` the provider's upstream receives. xe-connect only
+lowercases it and drops the port; the `--p…`/`--n…` suffix is opaque. Nothing is
+rewritten to another shape. Plain `.localhost` names, extra labels and
+trailing-dot names (`notes.app.localhost.`) are rejected with `invalid_host`.
+Labels start with a letter or digit, then use letters, digits, `-` or `_`, up to
+63 characters. The listener port is the port of this agent, not a remote
+container's port.
 
 Resolution is demand-driven:
 
@@ -238,9 +291,10 @@ then drains outstanding persistence before releasing the identity lock. The
 agent owns a started listener even when its parent stops polling `serve_http()`.
 
 The CLI only applies arguments and drives that lifecycle. A parent application
-can use the same core and supply its state location and names. A Unix listener
-adapter and Swift bindings are subsequent integration work; no Workerd or
-launcher files are changed by this crate.
+can use the same core and supply its state location and names.
+`Agent::serve_unix` and `bind_unix_socket` serve the same handler on a Unix
+socket, and `Agent::serve_echo` serves the preview echo. Xe Launcher runs the
+binary as a child process with Unix sockets for both addresses.
 
 **The upstream must serve local services only.** It must return 404 for unknown
 hostnames and must never route an unknown hostname back into xe-connect. Use a
@@ -264,7 +318,31 @@ JSON operations: pairing, hostname probing, and opening an HTTP stream. Actual
 requests use HTTP/1.1 over a bidirectional iroh stream. Bodies are not encoded
 into JSON. Browser TLS and container lifecycle stay with the local gateway.
 The HTTP-stream operation carries an optional original `scheme`, defaulting to
-HTTP for older requests.
+HTTP for older requests. Frames are a big-endian u32 length followed by at most
+16 KiB of JSON; `xe-connect-core::protocol` defines them without any transport.
+
+## Browser and mobile peers
+
+Browser extensions and mobile browsers can join as client-only peers (they
+cannot accept direct UDP or serve services). This crate keeps what they need in
+place:
+
+- **No trailing-dot relay URLs.** iroh's production relay constants are FQDNs
+  such as `https://euc1-1.relay.n0.iroh.link.`, which Safari/WebKit (including
+  iOS browsers) cannot connect to. The agent uses the same relays without the
+  dot, and strips it from every relay URL it advertises or stores: its own
+  address, tickets it encodes or decodes, pairing replies, discovery replies and
+  `last_address`. Native peers reach the same relays either way.
+- **Shared core.** `xe-connect-core` builds for `wasm32-unknown-unknown`
+  (`Ticket::decode_at` takes the caller's clock). CI checks that target.
+- **Same iroh.** The agent uses iroh 1.5, matching the browser extension.
+- **Relays stay enabled.** A browser peer can only reach this computer through
+  a relay, so relay mode is never disabled.
+- **Pairing direction.** The joining side dials the inviting side. A suspended
+  mobile tab cannot accept connections, so prefer generating tickets on desktop
+  and joining from mobile.
+- **Identity.** Peers are stored by endpoint ID; a browser peer must persist its
+  secret key or it has to pair again after reload.
 
 ## Diagnostics
 
@@ -368,7 +446,7 @@ history. Pairing attempt counts include attempts admitted by the limiter; attemp
 rejected because the window is full do not increase these counts. Optional/null
 values mean not observed or not exposed, not zero.
 
-The network-report API is marked unstable by iroh. This crate pins iroh to 1.3.0
+The network-report API is marked unstable by iroh. This crate pins iroh to 1.5.0
 and maps that report into the diagnostics schema, so upgrading iroh requires
 reviewing the mapping. The feature exposes existing reports; this endpoint does
 not trigger extra network probing.
@@ -388,16 +466,16 @@ the other computer's service.
 
 | Computer | Agent (`listen`) | Gateway (`upstream`) | Dummy service | Hostname |
 | --- | --- | --- | --- | --- |
-| A | 5210 | 5211 | 5212 | `alpha.localhost` |
-| B | 5220 | 5221 | 5222 | `beta.web.localhost` |
+| A | 5210 | 5211 | 5212 | `alpha.app.localhost` |
+| B | 5220 | 5221 | 5222 | `beta--nweb.app.localhost` |
 
 All listeners use `127.0.0.1`. The script prints a private diagnostics UI link for
 each computer. Open both, create an invitation in A, paste it into B, and test
-`beta.web.localhost` from A or `alpha.localhost` from B. Pairing stays manual; the
+`beta--nweb.app.localhost` from A or `alpha.app.localhost` from B. Pairing stays manual; the
 script also prints the exact `invite` and `pair` commands for terminal use. Before pairing, each
 agent serves only its own hostname. After pairing, open
-`http://beta.web.localhost:5210/` to reach B through A, or
-`http://alpha.localhost:5220/` to reach A through B. The response identifies the
+`http://beta--nweb.app.localhost:5210/` to reach B through A, or
+`http://alpha.app.localhost:5220/` to reach A through B. The response identifies the
 computer, gateway, service port, and authenticated source peer. The script also
 prints `curl --resolve` commands for clients without `.localhost` resolution.
 
@@ -417,9 +495,10 @@ deno task test:demo
 ```
 
 ```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo fmt --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+cargo check --locked -p xe-connect-core --target wasm32-unknown-unknown
 ```
 
 The core network tests use local gateways and direct loopback iroh endpoints,

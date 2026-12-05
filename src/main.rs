@@ -1,19 +1,20 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
+use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Method, Request};
+use hyper::{Method, Request, header::HOST};
 use hyper_util::{
     client::legacy::Client,
-    rt::{TokioExecutor, TokioTimer},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use iroh::EndpointAddr;
 use tokio::{net::TcpListener, time::timeout};
 use xe_connect::{
     Agent, Config, Peer, StateStore,
-    config::{Settings, Ticket},
+    config::{Listen, Settings, Ticket, Upstream},
 };
 
 #[derive(Parser)]
@@ -25,10 +26,11 @@ struct Args {
     /// Persistent identity and configuration directory; defaults to the working directory.
     #[arg(long, alias = "folder", global = true, default_value = ".")]
     state_dir: PathBuf,
-    /// Persist the HTTP loopback listener address.
+    /// Persist the local listener: a loopback address, or unix:/absolute/path.
     #[arg(long, global = true)]
-    listen: Option<SocketAddr>,
-    /// Persist the local HTTP(S) gateway origin, preserving requested .localhost hosts.
+    listen: Option<Listen>,
+    /// Persist the local service gateway: a loopback HTTP(S) origin, or
+    /// unix:/absolute/path. Requested <name>.app.localhost hosts are preserved.
     #[arg(long, global = true)]
     upstream: Option<String>,
     /// Persist the HEAD / probe deadline in milliseconds (default: 500).
@@ -45,7 +47,12 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Run the agent (also the default when no command is supplied).
-    Serve,
+    Serve {
+        /// Preview mode: bind the unix: upstream and answer paired computers with
+        /// this device's name and the requested service, never real applications.
+        #[arg(long)]
+        echo_upstream: bool,
+    },
     /// Print a one-use pairing ticket, valid for 10 minutes by default.
     Invite {
         #[arg(long, default_value_t = 600)]
@@ -101,28 +108,44 @@ async fn main() -> Result<()> {
         .await?;
     }
 
-    match args.command.unwrap_or(Command::Serve) {
-        Command::Serve => {
+    match args.command.unwrap_or(Command::Serve {
+        echo_upstream: false,
+    }) {
+        Command::Serve { echo_upstream } => {
             let reader = store.clone();
             let config = disk(move || reader.read::<Config>()).await?;
-            let listener = TcpListener::bind(config.listen)
-                .await
-                .context("bind HTTP listener")?;
-            let agent = Agent::start(store.clone()).await?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "ready", "endpoint_id": id, "listen": config.listen,
-                    "state_dir": store.directory(), "device_name": config.profile.device_name,
-                    "user_name": config.profile.user_name,
-                })
+            let upstream = config.upstream()?;
+            ensure!(
+                !echo_upstream || matches!(upstream, Upstream::Unix(_)),
+                "--echo-upstream requires --upstream unix:/path"
             );
-            let serving = agent.clone().serve_http(listener);
-            tokio::select! {
-                result = serving => result?,
-                result = shutdown_signal() => result?,
-            }
+            // TCP binds first so a busy port fails before identity work. A Unix
+            // socket may replace a stale file, so it waits for the agent lock.
+            let tcp = match &config.listen {
+                Listen::Tcp(address) => Some(
+                    TcpListener::bind(address)
+                        .await
+                        .context("bind HTTP listener")?,
+                ),
+                Listen::Unix(_) => None,
+            };
+            let agent = Agent::start(store.clone()).await?;
+            let mut sockets = Vec::new();
+            let result = serve(
+                &agent,
+                &config,
+                tcp,
+                echo_upstream.then_some(upstream),
+                &mut sockets,
+                &id,
+                &store,
+            )
+            .await;
             agent.close().await;
+            for path in sockets {
+                let _ = std::fs::remove_file(path);
+            }
+            result?;
         }
         Command::Invite { expires_in } => {
             let ticket: Ticket = if running {
@@ -143,7 +166,8 @@ async fn main() -> Result<()> {
                             .last_address
                             .unwrap_or_else(|| EndpointAddr::new(identity.public())),
                         profile: config.profile,
-                    };
+                    }
+                    .sanitized();
                     xe_connect::agent::create_invitation(
                         &store,
                         peer,
@@ -213,13 +237,67 @@ async fn main() -> Result<()> {
             );
             ensure!(running, "start the agent before opening its UI");
             let config = disk(move || store.read::<Config>()).await?;
-            println!(
-                "http://{}/_xe/ui/#token={}",
-                config.listen, config.control_token
-            );
+            match config.listen {
+                Listen::Tcp(address) => {
+                    println!("http://{address}/_xe/ui/#token={}", config.control_token)
+                }
+                Listen::Unix(path) => {
+                    eprintln!(
+                        "The agent listens on unix:{}; open /_xe/ui/ through a same-origin gateway (Xe Launcher: compose-ui.localhost/_xe/ui/).",
+                        path.display()
+                    );
+                    println!("/_xe/ui/#token={}", config.control_token);
+                }
+            }
         }
     }
     Ok(())
+}
+
+async fn serve(
+    agent: &std::sync::Arc<Agent>,
+    config: &Config,
+    tcp: Option<TcpListener>,
+    echo: Option<Upstream>,
+    sockets: &mut Vec<PathBuf>,
+    id: &str,
+    store: &StateStore,
+) -> Result<()> {
+    let serving = match (&config.listen, tcp) {
+        (Listen::Tcp(_), Some(listener)) => agent.clone().serve_http(listener).boxed(),
+        #[cfg(unix)]
+        (Listen::Unix(path), _) => {
+            let listener = xe_connect::agent::bind_unix_socket(path)?;
+            sockets.push(path.clone());
+            agent.clone().serve_unix(listener).boxed()
+        }
+        _ => bail!("unsupported listener {}", config.listen),
+    };
+    let echo_upstream = echo.is_some();
+    let echoing = match echo {
+        #[cfg(unix)]
+        Some(Upstream::Unix(path)) => {
+            let listener = xe_connect::agent::bind_unix_socket(&path)?;
+            sockets.push(path);
+            agent.clone().serve_echo(listener).boxed()
+        }
+        Some(_) => bail!("--echo-upstream requires --upstream unix:/path"),
+        None => futures_util::future::pending().boxed(),
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "ready", "endpoint_id": id, "listen": config.listen,
+            "upstream": config.upstream, "echo_upstream": echo_upstream,
+            "state_dir": store.directory(), "device_name": config.profile.device_name,
+            "user_name": config.profile.user_name,
+        })
+    );
+    tokio::select! {
+        result = serving => result,
+        result = echoing => result,
+        result = shutdown_signal() => result,
+    }
 }
 
 async fn disk<R: Send + 'static>(work: impl FnOnce() -> Result<R> + Send + 'static) -> Result<R> {
@@ -236,16 +314,35 @@ async fn control(
     let config = disk(move || reader.read::<Config>()).await?;
     let request = Request::builder()
         .method(method)
-        .uri(format!("http://{}{path}", config.listen))
         .header("authorization", format!("Bearer {}", config.control_token))
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.unwrap_or_default())))?;
-    let client = Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .pool_max_idle_per_host(2)
-        .build_http();
+        .header("content-type", "application/json");
+    let request = match &config.listen {
+        Listen::Tcp(address) => request.uri(format!("http://{address}{path}")),
+        Listen::Unix(_) => request.uri(path).header(HOST, "localhost"),
+    }
+    .body(Full::new(Bytes::from(body.unwrap_or_default())))?;
     timeout(Duration::from_secs(30), async {
-        let response = client.request(request).await?;
+        let response = match &config.listen {
+            Listen::Tcp(_) => {
+                Client::builder(TokioExecutor::new())
+                    .pool_timer(TokioTimer::new())
+                    .build_http()
+                    .request(request)
+                    .await?
+            }
+            #[cfg(unix)]
+            Listen::Unix(socket) => {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .with_context(|| format!("connect to agent at unix:{}", socket.display()))?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(connection);
+                sender.send_request(request).await?
+            }
+            #[cfg(not(unix))]
+            Listen::Unix(_) => bail!("Unix socket listeners are not supported on this platform"),
+        };
         let status = response.status();
         let bytes = Limited::new(response.into_body(), 32_768)
             .collect()

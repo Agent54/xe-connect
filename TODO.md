@@ -12,7 +12,7 @@ being handled separately and are not tracked here.
 - [ ] Give unrelated installations different service IDs. Treat multiple hosts
   as interchangeable only when explicitly configured as providers of the same
   logical service, with compatible application state.
-- [ ] Persist local hostname bindings such as `notes.localhost → service-7a91`.
+- [ ] Persist local hostname bindings such as `notes.app.localhost → service-7a91`.
   Remote announcements must not overwrite an existing binding. Use a separate
   hostname for an unrelated service to preserve browser origin separation.
 - [ ] Add an export registry owned by the parent application: service ID → local
@@ -60,7 +60,7 @@ being handled separately and are not tracked here.
   launcher. Keep device and user names as display metadata; base permissions on
   authenticated identities and verified membership.
 - [ ] Keep private and shared services on distinct local names where needed,
-  such as `notes.localhost` and `notes.team.localhost`. Resolve naming conflicts
+  such as `notes.app.localhost` and `notes--team.app.localhost`. Resolve naming conflicts
   through the launcher, without silently replacing existing browser origins.
 - [ ] Explain the remaining trust boundary: an approved provider receives that
   service's traffic. Transport permissions do not replace the application's
